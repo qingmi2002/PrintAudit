@@ -53,7 +53,9 @@ DEFAULT_CONFIG = {
     "mysql_user": "root",
     "mysql_pass": "",
     "mysql_db": "print_audit",
-    "auto_listen_on_start": True
+    "auto_listen_on_start": True,
+    "auto_config_event_log": True,   # 启动时自动启用并扩容系统打印日志
+    "event_log_max_mb": 256          # 默认系统日志存储容量 (MB)，可设为 100/256/512/1024
 }
 # ============================================
 
@@ -282,8 +284,8 @@ class PrintAuditProApp:
     def __init__(self, root: tk.Tk, silent_mode: bool = False):
         self.root = root
         self.silent_mode = silent_mode
-        self.root.title("单位集中打印审计与部署系统 Pro v3 (高可用防死机版)")
-        self.root.geometry("1060x660")
+        self.root.title("单位集中打印审计与部署系统 Pro v3.1 (高可用防丢数版)")
+        self.root.geometry("1060x680")
 
         # 捕获 Tkinter UI 回调异常
         self.root.report_callback_exception = self._handle_tk_exception
@@ -301,6 +303,10 @@ class PrintAuditProApp:
         except Exception as e:
             logger.error("启动时初始化数据库失败: %s", e)
 
+        # 启动时自动配置 Windows 打印日志容量与真实文件名策略（静默执行，防丢数据）
+        if self.config.get("auto_config_event_log", True):
+            self.configure_event_log_env(silent=True)
+
         self.build_ui()
         self.refresh_data()
         self.refresh_autostart_status()
@@ -311,7 +317,10 @@ class PrintAuditProApp:
         # 订阅健康巡检定时器（每 10 秒检查一次是否需要自动重连）
         self.root.after(10000, self.check_subscription_health)
 
-        logger.info("程序已启动 (silent_mode=%s, db_type=%s)", self.silent_mode, self.config["db_type"])
+        logger.info(
+            "程序已启动 (silent_mode=%s, db_type=%s, log_max_mb=%s)",
+            self.silent_mode, self.config["db_type"], self.config.get("event_log_max_mb", 256)
+        )
 
         # 静默启动模式：自动开始监听并隐藏到系统托盘
         if self.silent_mode:
@@ -412,15 +421,31 @@ class PrintAuditProApp:
         frame = ttk.Frame(self.tab_deploy, padding=15)
         frame.pack(fill=tk.BOTH, expand=True)
 
-        # 区域 1：一键环境初始化
-        lf1 = ttk.LabelFrame(frame, text="1. 打印服务器审计环境一键部署（需管理员权限）", padding=10)
+        # 区域 1：系统日志存储量与审计环境自动配置
+        lf1 = ttk.LabelFrame(frame, text="1. 系统打印日志存储量与审计环境（打开软件自动配置，防丢数据）", padding=10)
         lf1.pack(fill=tk.X, pady=(0, 10))
 
-        ttk.Label(
+        row1 = ttk.Frame(lf1)
+        row1.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(row1, text="Windows 打印日志最大容量：").pack(side=tk.LEFT)
+        self.log_size_var = tk.StringVar(value=str(self.config.get("event_log_max_mb", 256)))
+        size_combo = ttk.Combobox(
+            row1, textvariable=self.log_size_var,
+            values=["100", "256", "512", "1024"], width=8, state="readonly"
+        )
+        size_combo.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row1, text="MB（推荐 256MB 或 512MB）").pack(side=tk.LEFT, padx=(0, 14))
+
+        ttk.Button(row1, text="⚡ 立即应用并保存", command=self.apply_event_log_config, width=18).pack(side=tk.LEFT)
+
+        self.auto_config_log_var = tk.BooleanVar(value=self.config.get("auto_config_event_log", True))
+        ttk.Checkbutton(
             lf1,
-            text="自动执行：① 开启 PrintService/Operational 事件日志并扩容至 100MB；② 写入注册表策略允许记录真实打印文件名。"
-        ).pack(anchor=tk.W, pady=(0, 6))
-        ttk.Button(lf1, text="⚡ 一键部署审计环境", command=self.one_click_deploy_env, width=22).pack(anchor=tk.W)
+            text="每次打开软件时自动启用 PrintService/Operational 日志、自动扩容至上述容量并开启真实文件名记录",
+            variable=self.auto_config_log_var,
+            command=self.save_auto_config_log_option
+        ).pack(anchor=tk.W)
 
         # 区域 2：开机自启 + 进程保活看门狗
         lf_auto = ttk.LabelFrame(frame, text="2. 开机自启与防死机进程保活看门狗（最高权限，自动绕过 UAC）", padding=10)
@@ -503,6 +528,55 @@ class PrintAuditProApp:
             "• 若对接 MySQL，请确保账号拥有目标库的 CREATE、SELECT、INSERT 权限。"
         )
         ttk.Label(frame, text=tip, foreground="#555555").grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(10, 0))
+
+    # ================= 系统日志存储量自动配置 =================
+    def save_auto_config_log_option(self):
+        self.config["auto_config_event_log"] = self.auto_config_log_var.get()
+        self.save_config()
+
+    def configure_event_log_env(self, silent: bool = True) -> bool:
+        """启用 PrintService/Operational 日志、设置循环覆盖与大容量上限，并开启真实文件名策略"""
+        try:
+            max_mb = int(self.config.get("event_log_max_mb", 256))
+            if max_mb < 64:
+                max_mb = 64
+            max_bytes = max_mb * 1024 * 1024  # 严格为 64KB 整数倍
+
+            # /e:true 启用日志；/ms: 设置最大容量；/rt:false 满后循环覆盖不中断记录
+            subprocess.run(
+                ["wevtutil", "sl", LOG_CHANNEL, "/e:true", f"/ms:{max_bytes}", "/rt:false"],
+                check=True, capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            reg_path = r"SOFTWARE\Policies\Microsoft\Windows NT\Printers"
+            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_SET_VALUE)
+            winreg.SetValueEx(key, "ShowJobTitleInEventLogs", 0, winreg.REG_DWORD, 1)
+            winreg.CloseKey(key)
+
+            logger.info("系统打印日志环境已自动配置完成 (容量=%dMB, 真实文件名策略=已开启)", max_mb)
+            if not silent:
+                messagebox.showinfo(
+                    "配置成功",
+                    f"已完成系统日志配置并保存：\n"
+                    f"1. PrintService/Operational 日志已启用\n"
+                    f"2. 日志存储上限已设为 {max_mb} MB（循环覆盖不中断）\n"
+                    f"3. 已开启记录真实打印文件名策略"
+                )
+            return True
+        except Exception as e:
+            logger.error("自动配置系统打印日志环境失败: %s", e)
+            if not silent:
+                messagebox.showerror("配置失败", f"请确认已【以管理员身份运行】本程序。\n\n详情：{e}")
+            return False
+
+    def apply_event_log_config(self):
+        try:
+            self.config["event_log_max_mb"] = int(self.log_size_var.get())
+            self.config["auto_config_event_log"] = self.auto_config_log_var.get()
+            self.save_config()
+        except Exception as e:
+            messagebox.showerror("参数错误", f"日志容量设置无效：{e}")
+            return
+        self.configure_event_log_env(silent=False)
 
     # ================= 开机自启 + 进程保活看门狗 =================
     def save_auto_listen_option(self):
@@ -598,26 +672,6 @@ class PrintAuditProApp:
             os.startfile(ERROR_LOG_FILE)
         except Exception as e:
             messagebox.showerror("打开失败", f"无法打开日志文件 {ERROR_LOG_FILE}：\n{e}")
-
-    def one_click_deploy_env(self):
-        try:
-            subprocess.run(
-                ["wevtutil", "sl", LOG_CHANNEL, "/e:true", "/ms:104857600"],
-                check=True, capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            reg_path = r"SOFTWARE\Policies\Microsoft\Windows NT\Printers"
-            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_SET_VALUE)
-            winreg.SetValueEx(key, "ShowJobTitleInEventLogs", 0, winreg.REG_DWORD, 1)
-            winreg.CloseKey(key)
-
-            logger.info("一键部署审计环境成功")
-            messagebox.showinfo(
-                "部署成功",
-                "已完成：\n1. PrintService/Operational 日志已启用（容量 100MB）\n2. 已开启记录真实打印文件名策略"
-            )
-        except Exception as e:
-            logger.error("一键部署审计环境失败: %s", e)
-            messagebox.showerror("部署失败", f"请确认已【以管理员身份运行】本程序。\n\n详情：{e}")
 
     def load_printers(self):
         for item in self.printer_tree.get_children():
@@ -788,11 +842,11 @@ class PrintAuditProApp:
         except Exception as e:
             self.is_monitoring = True  # 允许健康巡检后续自动重试
             self.need_reconnect = True
-            self.status_var.set("状态：监听异常（等待重连/请先一键部署）")
+            self.status_var.set("状态：监听异常（等待重连）")
             self.lbl_status.config(foreground="red")
             logger.error("启动监听失败: %s", e)
             if not silent:
-                messagebox.showerror("启动失败", f"请先在【一键部署与保活】页点击一键部署环境。\n\n详情：{e}")
+                messagebox.showerror("启动失败", f"请确认已以管理员身份运行，并在【一键部署与保活】页应用日志配置。\n\n详情：{e}")
 
     def stop_monitoring(self):
         self.is_monitoring = False
@@ -861,7 +915,7 @@ class PrintAuditProApp:
                 pystray.MenuItem("查看运行日志", lambda icon, item: self.root.after(0, self.open_error_log)),
                 pystray.MenuItem("彻底退出", self.quit_app)
             )
-            self.tray_icon = pystray.Icon("PrintAudit", self._create_tray_image(), "打印审计监控Pro v3(运行中)", menu)
+            self.tray_icon = pystray.Icon("PrintAudit", self._create_tray_image(), "打印审计监控Pro v3.1(运行中)", menu)
             threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def show_from_tray(self, icon=None, item=None):
