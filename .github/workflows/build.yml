@@ -1,12 +1,17 @@
-name: Build Windows EXE (PrintAuditPro v3)
+name: Build & Release Windows EXE (PrintAuditPro)
 
 on:
   push:
     branches: [ main, master ]
+    tags:
+      - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-windows:
+  build-and-release:
     runs-on: windows-latest
 
     steps:
@@ -35,9 +40,22 @@ jobs:
             print_audit_pro.py
         shell: cmd
 
-      - name: Upload compiled EXE artifact
-        uses: actions/upload-artifact@v4
+      - name: Determine Release Tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "v3.1.${{ github.run_number }}"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: PrintAuditPro-v3-Windows-EXE
-          path: dist/PrintAuditPro.exe
-          retention-days: 30
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: PrintAuditPro ${{ steps.meta.outputs.tag }}
+          files: dist/PrintAuditPro.exe
+          generate_release_notes: true
+          make_latest: true
